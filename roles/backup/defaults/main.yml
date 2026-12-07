@@ -64,14 +64,14 @@ backup_age_recipients: []
 # the operator's machine. The binary is built in transparent CI for amd64 + arm64
 # (.github/workflows/build-age-plugin-yubikey.yml) and installed on PATH, pinned by sha256
 # below. A version bump must update the version + BOTH per-arch shas together.
-backup_age_plugin_yubikey_version: "0.5.1"
+backup_age_plugin_yubikey_version: "0.6.0"
 backup_age_plugin_yubikey_repo: "tianshanghong/miuops"
 # Per-arch sha256 of the CI-built binary, from the `age-plugin-yubikey-v<version>` release.
 # Pin after dispatching the build workflow; read each from the published `.sha256` sidecar
-# (e.g. `gh release download age-plugin-yubikey-v0.5.1 -R tianshanghong/miuops -p '*.sha256' -D -`).
+# (e.g. `gh release download age-plugin-yubikey-v0.6.0 -R tianshanghong/miuops -p '*.sha256' -D -`).
 backup_age_plugin_yubikey_sha256:
-  amd64: "bdb2ea79011a72f07d213752fd33ccd029d3a2096682f05d859871df948a7bde"
-  arm64: "c9257d6c61f2a6e8b07062be81ccd71dae2ee4e3ad3bd164c59c8ed9adcb384a"
+  amd64: "6d713a7504d897acea5739dfde4ea728e34d7f5a694b1fb8238dbd4341e594f6"
+  arm64: "a740c7a752af58e0182cd1d2a920092a0cb3b38603187fe7a6ed34f582fb7fa4"
 
 # --- AWS credentials --------------------------------------------------------
 # config/secret split. The ACCESS KEY + SECRET are SECRETS: `miuops backup-setup`
