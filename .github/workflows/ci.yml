@@ -40,6 +40,7 @@ jobs:
             tests/backup_bucket_resolve_test.sh \
             tests/backup_setup_cmd_test.sh \
             tests/backup_setup_script_test.sh \
+            tests/backup_retention_policy_test.sh \
             tests/backup_rotate_test.sh \
             tests/backup_restore_test.sh \
             tests/backup_verify_test.sh \
@@ -50,6 +51,7 @@ jobs:
           bash tests/backup_bucket_resolve_test.sh
           bash tests/backup_setup_cmd_test.sh
           bash tests/backup_setup_script_test.sh
+          bash tests/backup_retention_policy_test.sh
           bash tests/backup_rotate_test.sh
           bash tests/backup_docs_lint_test.sh
           bash tests/backup_config_template_test.sh

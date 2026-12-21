@@ -220,7 +220,7 @@ tar of a self-hosted data volume.
 
 **Why one bucket for the fleet?** One lifecycle policy and one Object Lock config to manage, rather than one per server. Per-server isolation comes from the prefix layout and the per-server scoped IAM user, not from separate buckets.
 
-**Why a per-server scoped IAM user?** Each server holds only its own access key, scoped to its own prefix — Put, Get, List on `<server>/*`, no Delete. The backup job itself never deletes; retention is enforced entirely by S3 (Object Lock + lifecycle), so a compromised host cannot erase history (its own or any other server's). Object Lock (Governance, 30 days) prevents deletion by anyone without the `s3:BypassGovernanceRetention` permission. Volume backups can optionally be encrypted client-side (age) before upload — see [Backup Encryption](BACKUP_ENCRYPTION.md).
+**Why a per-server scoped IAM user?** Each server holds only its own access key, scoped to its own prefix — Put, Get, List on `<server>/*`, no Delete. The backup job itself never deletes; retention is enforced entirely by S3 (Object Lock + lifecycle), so a compromised host cannot erase history (its own or any other server's). Object Lock (Governance, 97 days, aligned with lifecycle expiration) prevents deletion by anyone without the `s3:BypassGovernanceRetention` permission. Volume backups can optionally be encrypted client-side (age) before upload — see [Backup Encryption](BACKUP_ENCRYPTION.md).
 
 For role configuration see [roles/backup/README.md](../roles/backup/README.md); for restore procedures, see [Disaster Recovery](DISASTER_RECOVERY.md).
 

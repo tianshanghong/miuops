@@ -18,8 +18,12 @@ S3 bucket: {project}-backup
   timer stops each volume's writers, tars the volume, optionally encrypts it, and
   streams it to S3. One object per volume per run, keyed by UTC timestamp.
   See [roles/backup/README.md](../roles/backup/README.md).
-- **Object Lock** (Governance, 30 days) prevents deletion of any backup
-- **Lifecycle**: transition to Glacier at 30 days, expire at 90 days
+- **Object Lock** (Governance, 97 days) prevents deletion of any backup across
+  the full retention window (aligned with lifecycle expiration)
+- **Lifecycle**: transition to Glacier Instant Retrieval at 7 days (instant
+  reads for `miuops backup-restore` / `backup-verify`), expire at 97 days,
+  delete noncurrent versions after 1 day (once their lock expires), clean up
+  expired delete markers, and abort incomplete multipart uploads after 7 days
 - **IAM policy**: PutObject + GetObject + ListBucket only (no DeleteObject); the
   backup job never deletes — retention is enforced by S3 alone
 

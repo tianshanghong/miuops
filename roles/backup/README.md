@@ -167,9 +167,14 @@ an admin profile for a fleet-wide view.)
 ## Retention
 
 The job **never deletes** anything. Retention is enforced entirely by S3:
-Object Lock (Governance, 30 days) blocks deletion and the bucket lifecycle
-transitions to Glacier at 30 days and expires at 90 — so a compromised host
-(or a bug here) cannot erase history.
+Object Lock (Governance, 97 days) blocks deletion for the full retention window,
+and the bucket lifecycle transitions to Glacier Instant Retrieval at 7 days
+(instant reads for `miuops backup-restore` / `backup-verify`), expires at 97
+days (zero early-deletion fee), deletes noncurrent versions after 1 day (once
+their lock expires), cleans up expired delete markers, and aborts incomplete
+multipart uploads after 7 days — so a compromised host (or a bug here) cannot
+erase history. Update an existing bucket's policy idempotently with
+`miuops backup-retention [--server <server>]`.
 
 ## Operations
 
