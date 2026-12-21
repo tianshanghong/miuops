@@ -546,8 +546,11 @@ obs_opted_out() {
 # Defensive under `set -euo pipefail` (grep no-match is expected, not fatal); the S3 bucket
 # charset has no '#', so the inline-comment strip cannot truncate a valid value.
 resolve_backup_bucket() {
-    local _h="$1" _f _line _val
-    for _f in "${FLEET_DIR}/host_vars/${_h}.yml" "${FLEET_DIR}/group_vars/all.yml"; do
+    local _h="${1:-}" _f _line _val
+    local _files=()
+    [[ -n "$_h" ]] && _files+=("${FLEET_DIR}/host_vars/${_h}.yml")
+    _files+=("${FLEET_DIR}/group_vars/all.yml")
+    for _f in "${_files[@]}"; do
         [ -f "$_f" ] || continue
         _line="$(grep -aE '^backup_s3_bucket[[:space:]]*:' "$_f" 2>/dev/null | tail -1 || true)"
         [ -n "$_line" ] || continue
@@ -1008,6 +1011,34 @@ cmd_backup_setup() {
     fi
 }
 
+# Idempotently update Object Lock + lifecycle rules on the existing shared backup
+# bucket resolved from versioned config (group_vars/all.yml, or host_vars/<h>.yml
+# when --server is passed). Does not touch IAM, encryption, or public access block.
+cmd_backup_retention() {
+    local host="" bucket
+    local pass_through=()
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --server)   [[ $# -ge 2 ]] || die "backup-retention: --server requires a value"; host="$2"; shift 2 ;;
+            --server=*) host="${1#*=}"; shift ;;
+            --region)   [[ $# -ge 2 ]] || die "backup-retention: --region requires a value"; pass_through+=(--region "$2"); shift 2 ;;
+            --region=*) pass_through+=("$1"); shift ;;
+            -y | --yes) pass_through+=("$1"); shift ;;
+            *)          die "backup-retention: unknown argument '$1'" ;;
+        esac
+    done
+    if [[ -n "$host" ]]; then
+        valid_host_alias "$host" || die "backup-retention: invalid server name '${host}'."
+    fi
+    bucket="$(resolve_backup_bucket "$host")"
+    [[ -n "$bucket" ]] || die "backup-retention: no backup_s3_bucket configured in ${FLEET_DIR}/group_vars/all.yml${host:+ (or host_vars/${host}.yml)}."
+    if [[ ${#pass_through[@]} -gt 0 ]]; then
+        MIUOPS_BUCKET="$bucket" "${SCRIPT_DIR}/scripts/setup-s3-backup.sh" --update-retention "${pass_through[@]}"
+    else
+        MIUOPS_BUCKET="$bucket" "${SCRIPT_DIR}/scripts/setup-s3-backup.sh" --update-retention
+    fi
+}
+
 # Rotate a server's backup access key safely. AWS never returns an existing key's
 # secret, so a key is replaced, not recovered: create a fresh one, write it (merged)
 # into the fleet, push it to the host with apply, and ONLY then delete the old key --
@@ -1307,8 +1338,9 @@ if [[ "${1:-}" != "--source-only" ]]; then
         apply)         shift; cmd_apply "$@" ;;
         add-domain)    shift; cmd_add_domain "$@" ;;
         remove-domain) shift; cmd_remove_domain "$@" ;;
-        backup-setup)  shift; cmd_backup_setup "$@" ;;
-        backup-rotate) shift; cmd_backup_rotate "$@" ;;
+        backup-setup)     shift; cmd_backup_setup "$@" ;;
+        backup-retention) shift; cmd_backup_retention "$@" ;;
+        backup-rotate)    shift; cmd_backup_rotate "$@" ;;
         backup-restore) shift; cmd_backup_restore "$@" ;;
         backup-verify) shift; cmd_backup_verify "$@" ;;
         version|--version|-v) cmd_version ;;

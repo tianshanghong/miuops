@@ -165,9 +165,11 @@ miuops backup-setup --server <server>      # needs your AWS admin creds in the e
 ```
 
 `miuops backup-setup` resolves the bucket from versioned config (never re-typed), creates it
-on the first server (Object Lock Governance 30 days; Glacier at 30 days, expire at 90 days),
+on the first server (Object Lock Governance 97 days; Glacier Instant Retrieval at 7 days,
+expire at 97 days, noncurrent cleanup after 1 day, expired delete markers removed),
 and mints an IAM user scoped to **only** this server's `<server>/` prefix (PutObject/GetObject/
-ListBucket — no Delete, no cross-prefix). It then writes the new access key straight into
+ListBucket — no Delete, no cross-prefix). To update an existing bucket's Object Lock and
+lifecycle rules idempotently later, run `miuops backup-retention [--server <server>]`. It then writes the new access key straight into
 `fleet/secrets/<server>.vars.json`, **SOPS-encrypted** — the secret never hits disk in
 plaintext, and an existing file is merged, not clobbered. There is nothing to copy or paste.
 

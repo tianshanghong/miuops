@@ -9,14 +9,94 @@
 # server can read/write only its own backups.
 #
 # Usage:
-#   setup-s3-backup.sh                 interactive (prompts for project + server)
-#   setup-s3-backup.sh --server <name> non-interactive server (re-runnable per server)
+#   setup-s3-backup.sh                      interactive (prompts for project + server)
+#   setup-s3-backup.sh --server <name>      non-interactive server (re-runnable per server)
+#   setup-s3-backup.sh --update-retention --bucket <name> [--region <r>] [--yes]
+#                                           idempotently update Object Lock + lifecycle on an existing bucket
 #   MIUOPS_PROJECT=<p> MIUOPS_SERVER=<s> setup-s3-backup.sh   fully non-interactive
 #
 # Idempotent — safe to re-run if a previous run failed partway through.
 
-# -- Pure policy generator (sourceable for tests) ----------------------------
+# -- Retention policy constants (sourceable; plain vars so re-sourcing works) --
+# First-principles invariants:
+#   * 7d Standard keeps a zero-retrieval-fee hot window for backup-verify while
+#     avoiding Standard pricing for the rest of the retention window.
+#   * GLACIER_IR supports instant streaming reads in `miuops backup-restore` /
+#     `miuops backup-verify` (unlike GLACIER Flexible Retrieval).
+#   * 97d total retention = 7d Standard + 90d GLACIER_IR minimum duration ->
+#     $0 early-deletion fee on normally expiring objects.
+#   * Object Lock GOVERNANCE retention (97d) matches Lifecycle Expiration (97d)
+#     so overwritten/delete-marked objects stay locked for the full window even
+#     with 1d noncurrent expiration (no Day 31-96 overwrite-to-delete loophole),
+#     while admins with s3:BypassGovernanceRetention can still purge runaway bloat.
+#   * No NoncurrentVersionTransitions -> no transition/90d-floor penalty when
+#     expiring noncurrent versions after 1 day.
+#   * ExpiredObjectDeleteMarker lives in its own rule (required by S3 API).
+MIUOPS_BACKUP_STANDARD_DAYS=7
+MIUOPS_BACKUP_RETENTION_DAYS=97
+MIUOPS_BACKUP_NONCURRENT_EXPIRATION_DAYS=1
+MIUOPS_BACKUP_MULTIPART_ABORT_DAYS=7
+
+# -- Pure policy generators (sourceable for tests) ----------------------------
 #
+# Emit the bucket Object Lock default retention configuration as JSON on stdout.
+gen_object_lock_config() {
+    cat <<EOF
+{
+    "ObjectLockEnabled": "Enabled",
+    "Rule": {
+        "DefaultRetention": {
+            "Mode": "GOVERNANCE",
+            "Days": ${MIUOPS_BACKUP_RETENTION_DAYS}
+        }
+    }
+}
+EOF
+}
+
+# Emit the bucket S3 lifecycle configuration as JSON on stdout.
+gen_lifecycle_policy() {
+    cat <<EOF
+{
+    "Rules": [
+        {
+            "ID": "archive-and-expire",
+            "Status": "Enabled",
+            "Filter": {},
+            "Transitions": [
+                {
+                    "Days": ${MIUOPS_BACKUP_STANDARD_DAYS},
+                    "StorageClass": "GLACIER_IR"
+                }
+            ],
+            "Expiration": {
+                "Days": ${MIUOPS_BACKUP_RETENTION_DAYS}
+            },
+            "NoncurrentVersionExpiration": {
+                "NoncurrentDays": ${MIUOPS_BACKUP_NONCURRENT_EXPIRATION_DAYS}
+            }
+        },
+        {
+            "ID": "cleanup-expired-delete-markers",
+            "Status": "Enabled",
+            "Filter": {},
+            "Expiration": {
+                "ExpiredObjectDeleteMarker": true
+            }
+        },
+        {
+            "ID": "abort-incomplete-multipart-uploads",
+            "Status": "Enabled",
+            "Filter": {},
+            "AbortIncompleteMultipartUpload": {
+                "DaysAfterInitiation": ${MIUOPS_BACKUP_MULTIPART_ABORT_DAYS}
+            }
+        }
+    ]
+}
+EOF
+}
+
 # Emit the per-server inline IAM policy as JSON on stdout.
 #   $1 = bucket name   $2 = server name
 #
@@ -114,10 +194,44 @@ fi
 
 set -e
 
+# Apply Object Lock default retention FIRST, then lifecycle rules. Ordering is
+# security-critical: under `set -e`, a failed Object Lock update stops before
+# lifecycle is touched, so 1-day noncurrent expiration is never installed without
+# aligned retention lock protection.
+apply_bucket_retention() {
+    local bucket="$1" region="$2"
+    local lock_cfg lifecycle_cfg
+    lock_cfg="$(gen_object_lock_config)"
+    lifecycle_cfg="$(gen_lifecycle_policy)"
+
+    echo ""
+    echo "--- Configuring Object Lock (Governance, ${MIUOPS_BACKUP_RETENTION_DAYS} days) ---"
+
+    aws s3api put-object-lock-configuration \
+        --bucket "$bucket" \
+        --region "$region" \
+        --object-lock-configuration "$lock_cfg"
+
+    echo "Object Lock configured."
+
+    echo ""
+    echo "--- Configuring lifecycle rules ---"
+
+    aws s3api put-bucket-lifecycle-configuration \
+        --bucket "$bucket" \
+        --region "$region" \
+        --lifecycle-configuration "$lifecycle_cfg"
+
+    echo "Lifecycle rules configured."
+}
+
 # -- Argument parsing --------------------------------------------------------
 
 SERVER="${MIUOPS_SERVER:-}"
 PROJECT_NAME="${MIUOPS_PROJECT:-}"
+PROJECT_ARG=""
+BUCKET_ARG=""
+UPDATE_RETENTION=false
 # Honour a pre-set region (env or --region); prompt only if still unset + interactive.
 AWS_REGION="${AWS_REGION:-${MIUOPS_REGION:-}}"
 # --yes / MIUOPS_ASSUME_YES skips the confirm prompt so the script runs non-interactively.
@@ -126,6 +240,7 @@ ASSUME_YES="${MIUOPS_ASSUME_YES:-false}"
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --server)
+            [[ $# -ge 2 ]] || { echo "Error: $1 requires a value." >&2; exit 1; }
             SERVER="$2"
             shift 2
             ;;
@@ -134,14 +249,31 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         --project)
+            [[ $# -ge 2 ]] || { echo "Error: $1 requires a value." >&2; exit 1; }
             PROJECT_NAME="$2"
+            PROJECT_ARG="$2"
             shift 2
             ;;
         --project=*)
             PROJECT_NAME="${1#*=}"
+            PROJECT_ARG="${1#*=}"
+            shift
+            ;;
+        --bucket)
+            [[ $# -ge 2 ]] || { echo "Error: $1 requires a value." >&2; exit 1; }
+            BUCKET_ARG="$2"
+            shift 2
+            ;;
+        --bucket=*)
+            BUCKET_ARG="${1#*=}"
+            shift
+            ;;
+        --update-retention)
+            UPDATE_RETENTION=true
             shift
             ;;
         --region)
+            [[ $# -ge 2 ]] || { echo "Error: $1 requires a value." >&2; exit 1; }
             AWS_REGION="$2"
             shift 2
             ;;
@@ -154,20 +286,31 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         -h | --help)
-            echo "Usage: $0 [--project <name>] [--server <name>] [--region <r>] [--yes]"
-            echo "  --project <name>  fleet/bucket prefix (bucket = <name>-backup)"
-            echo "  --server <name>   per-server identity (IAM user + S3 prefix)"
-            echo "  --region <r>      AWS region (default us-west-2; skips the region prompt)"
-            echo "  -y, --yes         assume yes — skip the confirm prompt (non-interactive)"
-            echo "Env: MIUOPS_PROJECT, MIUOPS_SERVER, MIUOPS_REGION, MIUOPS_ASSUME_YES mirror the flags."
+            echo "Usage: $0 [--project <name> | --bucket <name>] [--server <name>] [--update-retention] [--region <r>] [--yes]"
+            echo "  --project <name>    fleet/bucket prefix (bucket = <name>-backup)"
+            echo "  --bucket <name>     explicit S3 bucket name (mutually exclusive with --project)"
+            echo "  --server <name>     per-server identity (IAM user + S3 prefix)"
+            echo "  --update-retention  idempotently update Object Lock + lifecycle on an existing bucket (no --server / IAM)"
+            echo "  --region <r>        AWS region (default us-west-2; skips the region prompt)"
+            echo "  -y, --yes           assume yes — skip the confirm prompt (non-interactive)"
+            echo "Env: MIUOPS_BUCKET, MIUOPS_PROJECT, MIUOPS_SERVER, MIUOPS_REGION, MIUOPS_ASSUME_YES mirror the flags."
             exit 0
             ;;
         *)
-            echo "Error: unknown argument '$1' (try --help)."
+            echo "Error: unknown argument '$1' (try --help)." >&2
             exit 1
             ;;
     esac
 done
+
+if [[ -n "$BUCKET_ARG" && -n "$PROJECT_ARG" ]]; then
+    echo "Error: --bucket and --project are mutually exclusive." >&2
+    exit 1
+fi
+if [[ "$UPDATE_RETENTION" == true && -n "$SERVER" ]]; then
+    echo "Error: --update-retention updates bucket-level retention only and cannot be combined with --server." >&2
+    exit 1
+fi
 
 # -- Prerequisite checks -----------------------------------------------------
 
@@ -194,6 +337,110 @@ CALLER_IDENTITY=$(aws sts get-caller-identity)
 echo "Authenticated as: $(echo "$CALLER_IDENTITY" | jq -r '.Arn')"
 echo ""
 
+# -- Retention-only update mode (existing bucket) ----------------------------
+
+if [[ "$UPDATE_RETENTION" == true ]]; then
+    echo "=============================================="
+    echo "      S3 Backup Retention Update              "
+    echo "=============================================="
+    echo ""
+
+    if [[ -n "$BUCKET_ARG" ]]; then
+        BUCKET_NAME="$BUCKET_ARG"
+    elif [[ -n "${MIUOPS_BUCKET:-}" ]]; then
+        BUCKET_NAME="$MIUOPS_BUCKET"
+    elif [[ -n "$PROJECT_NAME" ]]; then
+        if [[ ! "$PROJECT_NAME" =~ ^[a-z0-9][a-z0-9-]*$ ]]; then
+            echo "Error: invalid project name '${PROJECT_NAME}' — use lowercase letters, digits, hyphens (the S3 bucket charset)." >&2
+            exit 1
+        fi
+        BUCKET_NAME="${PROJECT_NAME}-backup"
+    else
+        if [[ -t 0 && "$ASSUME_YES" != true ]]; then
+            read -rp "Enter existing bucket name (e.g. myproject-backup): " BUCKET_NAME
+        else
+            BUCKET_NAME=""
+        fi
+    fi
+
+    if [[ -z "$BUCKET_NAME" ]]; then
+        echo "Error: bucket name is required (pass --bucket <name>, set MIUOPS_BUCKET, or run 'miuops backup-retention')." >&2
+        exit 1
+    fi
+    if [[ ! "$BUCKET_NAME" =~ ^[a-z0-9][a-z0-9.-]*$ ]]; then
+        echo "Error: invalid bucket name '${BUCKET_NAME}' — use lowercase letters, digits, dots, hyphens (the S3 bucket charset)." >&2
+        exit 1
+    fi
+
+    if [[ -z "$AWS_REGION" && -t 0 && "$ASSUME_YES" != true ]]; then
+        read -rp "Enter AWS region [us-west-2]: " AWS_REGION
+    fi
+    AWS_REGION=${AWS_REGION:-us-west-2}
+    if [[ ! "$AWS_REGION" =~ ^[a-z0-9-]+$ ]]; then
+        echo "Error: invalid AWS region '${AWS_REGION}' — use lowercase letters, digits, hyphens." >&2
+        exit 1
+    fi
+
+    echo ""
+    echo "This will idempotently update bucket-level retention on:"
+    echo "  - S3 bucket:   $BUCKET_NAME (region: $AWS_REGION)"
+    echo "  - Object Lock: Governance mode, ${MIUOPS_BACKUP_RETENTION_DAYS}-day default retention"
+    echo "  - Lifecycle:   Glacier Instant Retrieval after ${MIUOPS_BACKUP_STANDARD_DAYS} days, expire after ${MIUOPS_BACKUP_RETENTION_DAYS} days"
+    echo "                 (noncurrent expire after ${MIUOPS_BACKUP_NONCURRENT_EXPIRATION_DAYS} day, expired delete markers cleaned, incomplete multipart abort after ${MIUOPS_BACKUP_MULTIPART_ABORT_DAYS} days)"
+    echo "  - Untouched:   IAM users/policies/keys, default encryption, public access block"
+    echo ""
+    if [[ "$ASSUME_YES" != true ]]; then
+        if [[ ! -t 0 ]]; then
+            echo "Refusing to proceed without confirmation in a non-interactive shell." >&2
+            echo "Re-run with --yes (or MIUOPS_ASSUME_YES=true) to confirm." >&2
+            exit 1
+        fi
+        read -rp "Continue? (y/N): " CONFIRM
+        if [[ "$CONFIRM" != "y" && "$CONFIRM" != "Y" ]]; then
+            echo "Aborted."
+            exit 0
+        fi
+    fi
+
+    head_rc=0
+    head_out="$(aws s3api head-bucket --bucket "$BUCKET_NAME" --region "$AWS_REGION" 2>&1)" || head_rc=$?
+    if [[ $head_rc -ne 0 ]]; then
+        if printf '%s\n' "$head_out" | grep -qE '\(404\)|Not Found'; then
+            echo "Error: bucket '$BUCKET_NAME' does not exist — refusing to create a bucket in --update-retention mode." >&2
+        else
+            echo "Error: could not stat bucket '$BUCKET_NAME':" >&2
+            printf '%s\n' "$head_out" >&2
+        fi
+        exit 1
+    fi
+
+    lock_rc=0
+    lock_out="$(aws s3api get-object-lock-configuration --bucket "$BUCKET_NAME" --region "$AWS_REGION" 2>&1)" || lock_rc=$?
+    if [[ $lock_rc -ne 0 ]]; then
+        echo "Error: could not confirm Object Lock is enabled on '$BUCKET_NAME' — refusing to install ${MIUOPS_BACKUP_NONCURRENT_EXPIRATION_DAYS}-day noncurrent expiration without Object Lock:" >&2
+        printf '%s\n' "$lock_out" >&2
+        exit 1
+    fi
+    lock_enabled="$(printf '%s' "$lock_out" | jq -r '.ObjectLockConfiguration.ObjectLockEnabled // empty' 2>/dev/null || true)"
+    if [[ "$lock_enabled" != "Enabled" ]]; then
+        echo "Error: Object Lock is not enabled on '$BUCKET_NAME' (got '${lock_enabled:-<empty>}') — refusing to install ${MIUOPS_BACKUP_NONCURRENT_EXPIRATION_DAYS}-day noncurrent expiration without Object Lock." >&2
+        exit 1
+    fi
+
+    apply_bucket_retention "$BUCKET_NAME" "$AWS_REGION"
+
+    echo ""
+    echo "=============================================="
+    echo "      Retention Update Complete               "
+    echo "=============================================="
+    echo ""
+    echo "Bucket:      $BUCKET_NAME (region: $AWS_REGION)"
+    echo "Object Lock: Governance mode, ${MIUOPS_BACKUP_RETENTION_DAYS} days (applies to new objects)"
+    echo "Lifecycle:   GLACIER_IR at ${MIUOPS_BACKUP_STANDARD_DAYS}d, expire at ${MIUOPS_BACKUP_RETENTION_DAYS}d, noncurrent expire at ${MIUOPS_BACKUP_NONCURRENT_EXPIRATION_DAYS}d (applies to all objects)"
+    echo "=============================================="
+    exit 0
+fi
+
 # -- Prompts ------------------------------------------------------------------
 
 echo "=============================================="
@@ -203,8 +450,10 @@ echo ""
 
 # Bucket name: `miuops backup-setup` resolves the fleet bucket from versioned config and
 # passes it as MIUOPS_BUCKET, so the operator never re-types a project/bucket (the
-# divergent-bucket footgun). Standalone use still accepts --project (bucket = <project>-backup).
-if [[ -n "${MIUOPS_BUCKET:-}" ]]; then
+# divergent-bucket footgun). Standalone use still accepts --bucket or --project.
+if [[ -n "$BUCKET_ARG" ]]; then
+    BUCKET_NAME="$BUCKET_ARG"
+elif [[ -n "${MIUOPS_BUCKET:-}" ]]; then
     BUCKET_NAME="$MIUOPS_BUCKET"
 else
     if [[ -z "$PROJECT_NAME" ]]; then
@@ -235,8 +484,8 @@ fi
 # policy JSON, AWS CLI arguments, the S3 prefix, and the IAM user name. A crafted
 # value (quotes, spaces, '..', shell/JSON metachars) must be rejected here, never
 # relied on being blocked incidentally by AWS's own naming rules. The bucket may come
-# from --project (constrained above) or MIUOPS_BUCKET (config) -- validate the final
-# name regardless of source.
+# from --bucket, MIUOPS_BUCKET (config), or --project -- validate the final name
+# regardless of source.
 if [[ ! "$BUCKET_NAME" =~ ^[a-z0-9][a-z0-9.-]*$ ]]; then
     echo "Error: invalid bucket name '${BUCKET_NAME}' — use lowercase letters, digits, dots, hyphens (the S3 bucket charset)."
     exit 1
@@ -254,14 +503,18 @@ if [[ -z "$AWS_REGION" && -t 0 && "$ASSUME_YES" != true ]]; then
     read -rp "Enter AWS region [us-west-2]: " AWS_REGION
 fi
 AWS_REGION=${AWS_REGION:-us-west-2}
+if [[ ! "$AWS_REGION" =~ ^[a-z0-9-]+$ ]]; then
+    echo "Error: invalid AWS region '${AWS_REGION}' — use lowercase letters, digits, hyphens." >&2
+    exit 1
+fi
 
 echo ""
 echo "This will create / reuse:"
 echo "  - S3 bucket:  $BUCKET_NAME (region: $AWS_REGION) — shared by the fleet"
 echo "  - IAM user:   $IAM_USER (Put/Get/List on '${SERVER}/*' only — no Delete)"
 echo "  - S3 prefix:  ${SERVER}/  (this server's keyspace)"
-echo "  - Object Lock: Governance mode, 30-day retention"
-echo "  - Lifecycle:   Glacier after 30 days, expire after 90 days"
+echo "  - Object Lock: Governance mode, ${MIUOPS_BACKUP_RETENTION_DAYS}-day retention"
+echo "  - Lifecycle:   Glacier Instant Retrieval after ${MIUOPS_BACKUP_STANDARD_DAYS} days, expire after ${MIUOPS_BACKUP_RETENTION_DAYS} days (${MIUOPS_BACKUP_NONCURRENT_EXPIRATION_DAYS}-day noncurrent, expired delete markers cleaned)"
 echo ""
 if [[ "$ASSUME_YES" != true ]]; then
     if [[ ! -t 0 ]]; then
@@ -286,7 +539,7 @@ echo "--- Creating S3 bucket ---"
 # through to create + reconfigure, or a transient blip could re-touch a shared bucket we
 # simply could not confirm. Capture rc + message and branch on a genuine 404.
 head_rc=0
-head_out="$(aws s3api head-bucket --bucket "$BUCKET_NAME" 2>&1)" || head_rc=$?
+head_out="$(aws s3api head-bucket --bucket "$BUCKET_NAME" --region "$AWS_REGION" 2>&1)" || head_rc=$?
 if [[ $head_rc -eq 0 ]]; then
     echo "Bucket $BUCKET_NAME already exists, skipping creation."
     bucket_preexisted=true
@@ -315,6 +568,7 @@ fi
 # Bucket-level config (encryption / public-access / Object Lock / lifecycle) is applied
 # ONCE, when the bucket is first created. Adding a SERVER to an existing fleet bucket must
 # NOT re-touch the shared bucket -- a server onboard mints only its own IAM identity (below).
+# Use --update-retention (or `miuops backup-retention`) to explicitly update retention rules.
 if [[ "$bucket_preexisted" == true ]]; then
     echo ""
     echo "Reusing the existing fleet bucket — not re-applying bucket-level config"
@@ -328,6 +582,7 @@ echo "--- Configuring default encryption (SSE-S3) ---"
 
 aws s3api put-bucket-encryption \
     --bucket "$BUCKET_NAME" \
+    --region "$AWS_REGION" \
     --server-side-encryption-configuration '{
         "Rules": [{
             "ApplyServerSideEncryptionByDefault": {
@@ -345,6 +600,7 @@ echo "--- Blocking all public access ---"
 
 aws s3api put-public-access-block \
     --bucket "$BUCKET_NAME" \
+    --region "$AWS_REGION" \
     --public-access-block-configuration '{
         "BlockPublicAcls": true,
         "IgnorePublicAcls": true,
@@ -354,69 +610,7 @@ aws s3api put-public-access-block \
 
 echo "Public access blocked."
 
-# -- Object Lock default retention --------------------------------------------
-
-echo ""
-echo "--- Configuring Object Lock (Governance, 30 days) ---"
-
-aws s3api put-object-lock-configuration \
-    --bucket "$BUCKET_NAME" \
-    --object-lock-configuration '{
-        "ObjectLockEnabled": "Enabled",
-        "Rule": {
-            "DefaultRetention": {
-                "Mode": "GOVERNANCE",
-                "Days": 30
-            }
-        }
-    }'
-
-echo "Object Lock configured."
-
-# -- Lifecycle rules ----------------------------------------------------------
-
-echo ""
-echo "--- Configuring lifecycle rules ---"
-
-aws s3api put-bucket-lifecycle-configuration \
-    --bucket "$BUCKET_NAME" \
-    --lifecycle-configuration '{
-        "Rules": [
-            {
-                "ID": "archive-and-expire",
-                "Status": "Enabled",
-                "Filter": {},
-                "Transitions": [
-                    {
-                        "Days": 30,
-                        "StorageClass": "GLACIER"
-                    }
-                ],
-                "Expiration": {
-                    "Days": 90
-                },
-                "NoncurrentVersionTransitions": [
-                    {
-                        "NoncurrentDays": 30,
-                        "StorageClass": "GLACIER"
-                    }
-                ],
-                "NoncurrentVersionExpiration": {
-                    "NoncurrentDays": 90
-                }
-            },
-            {
-                "ID": "abort-incomplete-multipart-uploads",
-                "Status": "Enabled",
-                "Filter": {},
-                "AbortIncompleteMultipartUpload": {
-                    "DaysAfterInitiation": 7
-                }
-            }
-        ]
-    }'
-
-echo "Lifecycle rules configured."
+apply_bucket_retention "$BUCKET_NAME" "$AWS_REGION"
 fi
 
 # -- Create IAM user ----------------------------------------------------------
